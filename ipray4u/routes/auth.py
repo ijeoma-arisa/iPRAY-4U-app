@@ -11,7 +11,13 @@ from flask import (
     current_app,
     session,
 )
-from supabase_auth.errors import AuthApiError
+from supabase_auth.errors import (
+    AuthApiError,
+    AuthRetryableError,
+    AuthSessionMissingError,
+    AuthUnknownError,
+    AuthWeakPasswordError,
+)
 from ipray4u import limiter
 from ipray4u.supabase_client import get_supabase
 from ipray4u.db.profiles import ensure_profile_exists
@@ -27,12 +33,96 @@ PASSWORD_RESET_RATE_LIMIT_MESSAGE = (
     "Too many password reset requests. Please wait before trying again."
 )
 PASSWORD_RESET_ERROR_MESSAGE = (
-    "This password reset link is invalid or has expired. "
+    "This password reset link is invalid, has expired, or has already been used. "
     "Please request a new reset link."
+)
+PASSWORD_RESET_UNAVAILABLE_MESSAGE = (
+    "Password reset is temporarily unavailable. Please try again."
+)
+PASSWORD_RESET_VERIFICATION_RATE_LIMIT_MESSAGE = (
+    "Too many password reset attempts. Please wait before trying again."
+)
+PASSWORD_RESET_VERIFICATION_FAILED_MESSAGE = (
+    "We couldn't verify this password reset link. "
+    "Please request a new reset link."
+)
+PASSWORD_RESET_WEAK_PASSWORD_MESSAGE = (
+    "That password does not meet the password requirements. "
+    "Please request a new reset link and choose a different password."
+)
+PASSWORD_RESET_SAME_PASSWORD_MESSAGE = (
+    "Your new password must be different from your current password. "
+    "Please request a new reset link."
+)
+PASSWORD_RESET_UPDATE_REJECTED_MESSAGE = (
+    "Your password could not be updated. Please request a new reset link."
+)
+PASSWORD_RESET_UPDATE_UNCERTAIN_MESSAGE = (
+    "We couldn't confirm whether your password was updated. "
+    "Try signing in with your new password. If that doesn't work, "
+    "request a new reset link."
 )
 PASSWORD_RESET_TOKEN_HASH_KEY = "password_reset_token_hash"
 
+CONFIRMED_PASSWORD_REJECTION_CODES = frozenset({
+    "same_password",
+    "weak_password",
+})
+
 auth_blueprint = Blueprint("auth", __name__)
+
+
+def _get_error_status(error: Exception) -> int | None:
+    status = getattr(error, "status", None)
+    return status if isinstance(status, int) else None
+
+
+def _is_verification_rate_limit(error: Exception) -> bool:
+    if not isinstance(error, AuthApiError):
+        return False
+
+    status = _get_error_status(error)
+    if status is not None and status >= 500:
+        return False
+    if error.code == "over_request_rate_limit":
+        return True
+
+    return status == 429 and error.code is None
+
+
+def _is_confirmed_password_rejection(error: Exception) -> bool:
+    if isinstance(error, AuthSessionMissingError):
+        return True
+
+    status = _get_error_status(error)
+    if status is None or status >= 500:
+        return False
+
+    if isinstance(error, AuthWeakPasswordError):
+        return True
+
+    return (
+        isinstance(error, AuthApiError)
+        and error.code in CONFIRMED_PASSWORD_REJECTION_CODES
+    )
+
+
+def _password_rejection_message(error: Exception) -> str:
+    code = getattr(error, "code", None)
+    if isinstance(error, AuthWeakPasswordError) or code == "weak_password":
+        return PASSWORD_RESET_WEAK_PASSWORD_MESSAGE
+    if code == "same_password":
+        return PASSWORD_RESET_SAME_PASSWORD_MESSAGE
+    return PASSWORD_RESET_UPDATE_REJECTED_MESSAGE
+
+
+def _clear_recovery_session(supabase) -> None:
+    try:
+        supabase.auth.sign_out({"scope": "local"})
+    except Exception:
+        # Task 3 will add structured diagnostics. Do not log authentication
+        # exception details, which may contain sensitive response data.
+        current_app.logger.warning("Unable to clear local password recovery session")
 
 def normalize_email(value: str) -> str:
     return value.strip().casefold()
@@ -174,27 +264,71 @@ def reset_password():
 
     try:
         supabase = get_supabase()
+    except Exception:
+        current_app.logger.error("Unable to initialize password recovery client")
+        flash(PASSWORD_RESET_UNAVAILABLE_MESSAGE, "error")
+        return redirect(url_for("auth.reset_password_page"))
+
+    try:
         response = supabase.auth.verify_otp(
             {
                 "token_hash": token_hash,
                 "type": "recovery",
             }
         )
-        if not response.session:
-            raise RuntimeError("Password recovery session was not returned")
+        recovery_session = response.session
+    except Exception as error:
+        if _is_verification_rate_limit(error):
+            # Supabase documents 429 as a rate-limit rejection, but does not
+            # document the server's token-consumption ordering. Retain the
+            # token for a later manual attempt without guaranteeing reusability.
+            current_app.logger.warning("Password recovery verification rate limited")
+            flash(PASSWORD_RESET_VERIFICATION_RATE_LIMIT_MESSAGE, "error")
+            return redirect(url_for("auth.reset_password_page"))
 
-        supabase.auth.update_user({"password": password})
-    except Exception:
-        current_app.logger.exception("Unable to reset password")
+        # Transport, parsing, callback, and unknown failures can happen after
+        # Supabase consumes the OTP or establishes the in-memory session.
         session.pop(PASSWORD_RESET_TOKEN_HASH_KEY, None)
-        flash(PASSWORD_RESET_ERROR_MESSAGE, "error")
+        if isinstance(error, AuthApiError) and error.code == "otp_expired":
+            current_app.logger.info("Password recovery token rejected")
+            flash(PASSWORD_RESET_ERROR_MESSAGE, "error")
+        else:
+            if isinstance(error, (AuthRetryableError, AuthUnknownError)) or not isinstance(
+                error, AuthApiError
+            ):
+                _clear_recovery_session(supabase)
+            current_app.logger.warning("Password recovery verification failed")
+            flash(PASSWORD_RESET_VERIFICATION_FAILED_MESSAGE, "error")
         return redirect(url_for("auth.forgot_password_page"))
 
+    if not recovery_session:
+        session.pop(PASSWORD_RESET_TOKEN_HASH_KEY, None)
+        _clear_recovery_session(supabase)
+        current_app.logger.warning("Password recovery session was not returned")
+        flash(PASSWORD_RESET_VERIFICATION_FAILED_MESSAGE, "error")
+        return redirect(url_for("auth.forgot_password_page"))
+
+    # Verification is one-time. From this point forward the Flask token must
+    # never be offered for resubmission, regardless of the update outcome.
     session.pop(PASSWORD_RESET_TOKEN_HASH_KEY, None)
     try:
-        supabase.auth.sign_out({"scope": "local"})
-    except Exception:
-        current_app.logger.exception("Unable to clear password recovery session")
+        supabase.auth.update_user({"password": password})
+    except Exception as error:
+        if _is_confirmed_password_rejection(error):
+            current_app.logger.warning("Password update rejected")
+            flash(_password_rejection_message(error), "error")
+            destination = "auth.forgot_password_page"
+        else:
+            # Unrecognized API errors, 5xx responses, timeouts, transport
+            # errors, and response-processing failures are outcome-uncertain.
+            current_app.logger.error("Password update outcome is uncertain")
+            flash(PASSWORD_RESET_UPDATE_UNCERTAIN_MESSAGE, "error")
+            destination = "auth.login_page"
+
+        _clear_recovery_session(supabase)
+        return redirect(url_for(destination))
+
+    _clear_recovery_session(supabase)
 
     flash("Password updated. You can now log in.", "success")
     return redirect(url_for("auth.login_page"))

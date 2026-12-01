@@ -1,5 +1,14 @@
 import os
 
+import pytest
+from supabase_auth.errors import (
+    AuthApiError,
+    AuthRetryableError,
+    AuthSessionMissingError,
+    AuthUnknownError,
+    AuthWeakPasswordError,
+)
+
 from .helpers.assertions import assert_success_response
 from ipray4u import create_app, limiter
 from ipray4u.utils.success_messages import get_success
@@ -7,8 +16,15 @@ from ipray4u.routes.auth import (
     INVALID_EMAIL_MESSAGE,
     PASSWORD_RESET_ERROR_MESSAGE,
     PASSWORD_RESET_RATE_LIMIT_MESSAGE,
+    PASSWORD_RESET_SAME_PASSWORD_MESSAGE,
     PASSWORD_RESET_SENT_MESSAGE,
     PASSWORD_RESET_TOKEN_HASH_KEY,
+    PASSWORD_RESET_UNAVAILABLE_MESSAGE,
+    PASSWORD_RESET_UPDATE_REJECTED_MESSAGE,
+    PASSWORD_RESET_UPDATE_UNCERTAIN_MESSAGE,
+    PASSWORD_RESET_VERIFICATION_FAILED_MESSAGE,
+    PASSWORD_RESET_VERIFICATION_RATE_LIMIT_MESSAGE,
+    PASSWORD_RESET_WEAK_PASSWORD_MESSAGE,
     get_password_reset_email_key,
 )
 from .helpers.urls import (
@@ -480,10 +496,18 @@ def test_reset_password_missing_recovery_session_does_not_update_user(
     mock_supabase.auth.update_user.assert_not_called()
 
 
-def test_reset_password_too_short_does_not_update_user(client, mock_supabase):
+def test_reset_password_too_short_does_not_update_user(
+    client,
+    mock_supabase,
+    mocker,
+):
     with client.session_transaction() as flask_session:
         flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] = "recovery-token"
 
+    get_supabase = mocker.patch(
+        "ipray4u.routes.auth.get_supabase",
+        return_value=mock_supabase,
+    )
     response = client.post(
         RESET_PASSWORD_URL,
         data={"password": "short", "confirm-password": "short"},
@@ -493,12 +517,38 @@ def test_reset_password_too_short_does_not_update_user(client, mock_supabase):
     assert b"Password must be at least 8 characters" in response.data
     mock_supabase.auth.verify_otp.assert_not_called()
     mock_supabase.auth.update_user.assert_not_called()
+    mock_supabase.auth.sign_out.assert_not_called()
+    get_supabase.assert_not_called()
+    with client.session_transaction() as flask_session:
+        assert flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] == "recovery-token"
 
 
-def test_reset_password_mismatch_does_not_update_user(client, mock_supabase):
+def test_reset_password_preserves_eight_character_minimum(client, mock_supabase):
     with client.session_transaction() as flask_session:
         flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] = "recovery-token"
 
+    response = client.post(
+        RESET_PASSWORD_URL,
+        data={"password": "1234567", "confirm-password": "1234567"},
+    )
+
+    assert response.status_code == 400
+    assert b"Password must be at least 8 characters" in response.data
+    mock_supabase.auth.verify_otp.assert_not_called()
+
+
+def test_reset_password_mismatch_does_not_update_user(
+    client,
+    mock_supabase,
+    mocker,
+):
+    with client.session_transaction() as flask_session:
+        flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] = "recovery-token"
+
+    get_supabase = mocker.patch(
+        "ipray4u.routes.auth.get_supabase",
+        return_value=mock_supabase,
+    )
     response = client.post(
         RESET_PASSWORD_URL,
         data={
@@ -511,6 +561,10 @@ def test_reset_password_mismatch_does_not_update_user(client, mock_supabase):
     assert b"Passwords do not match" in response.data
     mock_supabase.auth.verify_otp.assert_not_called()
     mock_supabase.auth.update_user.assert_not_called()
+    mock_supabase.auth.sign_out.assert_not_called()
+    get_supabase.assert_not_called()
+    with client.session_transaction() as flask_session:
+        assert flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] == "recovery-token"
 
 
 def test_reset_password_updates_user_and_redirects_to_login(client, mock_supabase):
@@ -544,7 +598,11 @@ def test_reset_password_updates_user_and_redirects_to_login(client, mock_supabas
         assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
 
 
-def test_reset_password_update_failure_is_safe(client, mock_supabase):
+def test_reset_password_unknown_update_failure_has_uncertain_outcome(
+    client,
+    mock_supabase,
+    caplog,
+):
     with client.session_transaction() as flask_session:
         flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] = "recovery-token"
 
@@ -559,18 +617,26 @@ def test_reset_password_update_failure_is_safe(client, mock_supabase):
             "password": "new-password",
             "confirm-password": "new-password",
         },
-        follow_redirects=True,
     )
 
-    assert response.status_code == 200
-    assert PASSWORD_RESET_ERROR_MESSAGE.encode() in response.data
+    assert response.status_code == 302
+    assert response.headers["Location"] == LOGIN_URL
+    follow_up = client.get(LOGIN_URL)
+    assert b"confirm whether your password was updated" in follow_up.data
+    assert b"Try signing in with your new password" in follow_up.data
     assert b"Sensitive Supabase update error" not in response.data
+    assert "Sensitive Supabase update error" not in caplog.text
+    mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
 
     with client.session_transaction() as flask_session:
         assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
 
 
-def test_reset_password_verification_failure_is_safe(client, mock_supabase):
+def test_reset_password_unknown_verification_failure_is_safe(
+    client,
+    mock_supabase,
+    caplog,
+):
     with client.session_transaction() as flask_session:
         flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] = "recovery-token"
 
@@ -588,12 +654,436 @@ def test_reset_password_verification_failure_is_safe(client, mock_supabase):
     )
 
     assert response.status_code == 200
-    assert PASSWORD_RESET_ERROR_MESSAGE.encode() in response.data
+    assert b"verify this password reset link" in response.data
     assert b"Sensitive Supabase verification error" not in response.data
+    assert "Sensitive Supabase verification error" not in caplog.text
     mock_supabase.auth.update_user.assert_not_called()
+    mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
 
     with client.session_transaction() as flask_session:
         assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
+
+
+def _store_recovery_token(client, token="recovery-token"):
+    with client.session_transaction() as flask_session:
+        flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] = token
+
+
+def _post_password_reset(client, follow_redirects=False):
+    return client.post(
+        RESET_PASSWORD_URL,
+        data={
+            "password": "new-password",
+            "confirm-password": "new-password",
+        },
+        follow_redirects=follow_redirects,
+    )
+
+
+def test_reset_password_client_initialization_failure_retains_token(
+    client,
+    mocker,
+    caplog,
+):
+    sentinel = "SENTINEL-client-secret"
+    _store_recovery_token(client)
+    get_supabase = mocker.patch(
+        "ipray4u.routes.auth.get_supabase",
+        side_effect=Exception(sentinel),
+    )
+
+    response = _post_password_reset(client)
+
+    assert response.status_code == 302
+    assert response.headers["Location"] == RESET_PASSWORD_URL
+    follow_up = client.get(RESET_PASSWORD_URL)
+    assert PASSWORD_RESET_UNAVAILABLE_MESSAGE.encode() in follow_up.data
+    assert sentinel.encode() not in follow_up.data
+    assert sentinel not in caplog.text
+    get_supabase.assert_called_once()
+    with client.session_transaction() as flask_session:
+        assert flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] == "recovery-token"
+
+
+def test_reset_password_expired_token_is_removed(client, mock_supabase):
+    _store_recovery_token(client)
+    mock_supabase.auth.verify_otp.side_effect = AuthApiError(
+        "SENTINEL-expired-detail", 403, "otp_expired"
+    )
+
+    response = _post_password_reset(client, follow_redirects=True)
+
+    assert PASSWORD_RESET_ERROR_MESSAGE.encode() in response.data
+    mock_supabase.auth.update_user.assert_not_called()
+    mock_supabase.auth.sign_out.assert_not_called()
+    with client.session_transaction() as flask_session:
+        assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        AuthApiError("SENTINEL-rate-code", 400, "over_request_rate_limit"),
+        AuthApiError("SENTINEL-rate-status", 429, None),
+    ],
+    ids=["recognized-code", "status-only-429"],
+)
+def test_reset_password_verification_rate_limit_retains_token(
+    client,
+    mock_supabase,
+    error,
+):
+    _store_recovery_token(client)
+    mock_supabase.auth.verify_otp.side_effect = error
+
+    response = _post_password_reset(client)
+
+    assert response.status_code == 302
+    assert response.headers["Location"] == RESET_PASSWORD_URL
+    follow_up = client.get(RESET_PASSWORD_URL)
+    assert PASSWORD_RESET_VERIFICATION_RATE_LIMIT_MESSAGE.encode() in follow_up.data
+    mock_supabase.auth.update_user.assert_not_called()
+    mock_supabase.auth.sign_out.assert_not_called()
+    with client.session_transaction() as flask_session:
+        assert flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] == "recovery-token"
+
+
+def test_reset_password_conflicting_rate_limit_metadata_is_conservative(
+    client,
+    mock_supabase,
+):
+    _store_recovery_token(client)
+    mock_supabase.auth.verify_otp.side_effect = AuthApiError(
+        "SENTINEL-conflicting-rate-detail", 429, "otp_expired"
+    )
+
+    response = _post_password_reset(client)
+
+    assert response.status_code == 302
+    assert response.headers["Location"] == FORGOT_PASSWORD_URL
+    mock_supabase.auth.update_user.assert_not_called()
+    with client.session_transaction() as flask_session:
+        assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
+
+
+def test_reset_password_unknown_403_is_not_called_expired(client, mock_supabase):
+    _store_recovery_token(client)
+    mock_supabase.auth.verify_otp.side_effect = AuthApiError(
+        "SENTINEL-forbidden-detail", 403, None
+    )
+
+    response = _post_password_reset(client, follow_redirects=True)
+
+    assert b"verify this password reset link" in response.data
+    assert PASSWORD_RESET_ERROR_MESSAGE.encode() not in response.data
+    mock_supabase.auth.sign_out.assert_not_called()
+    mock_supabase.auth.update_user.assert_not_called()
+    with client.session_transaction() as flask_session:
+        assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        AuthRetryableError("SENTINEL-retryable", 503),
+        AuthUnknownError("SENTINEL-unknown", ValueError("SENTINEL-inner")),
+        RuntimeError("SENTINEL-runtime"),
+    ],
+    ids=["retryable", "unknown", "raw"],
+)
+def test_reset_password_ambiguous_verification_failure_cleans_up(
+    client,
+    mock_supabase,
+    caplog,
+    error,
+):
+    _store_recovery_token(client, "SENTINEL-recovery-token")
+    mock_supabase.auth.verify_otp.side_effect = error
+
+    response = _post_password_reset(client, follow_redirects=True)
+
+    assert b"verify this password reset link" in response.data
+    mock_supabase.auth.update_user.assert_not_called()
+    mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
+    assert "SENTINEL" not in caplog.text
+    assert b"SENTINEL" not in response.data
+    with client.session_transaction() as flask_session:
+        assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
+
+
+@pytest.mark.parametrize(
+    "verification_response",
+    [None, object()],
+    ids=["none-response", "missing-session-attribute"],
+)
+def test_reset_password_malformed_verification_response_cleans_up(
+    client,
+    mock_supabase,
+    verification_response,
+):
+    _store_recovery_token(client)
+    mock_supabase.auth.verify_otp.return_value = verification_response
+
+    response = _post_password_reset(client)
+
+    assert response.status_code == 302
+    assert response.headers["Location"] == FORGOT_PASSWORD_URL
+    mock_supabase.auth.update_user.assert_not_called()
+    mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
+    with client.session_transaction() as flask_session:
+        assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
+
+
+def test_reset_password_missing_verified_session_cleans_up(client, mock_supabase):
+    _store_recovery_token(client)
+    mock_supabase.auth.verify_otp.return_value.session = None
+
+    response = _post_password_reset(client, follow_redirects=True)
+
+    assert b"verify this password reset link" in response.data
+    mock_supabase.auth.update_user.assert_not_called()
+    mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
+
+
+def test_reset_password_malformed_verification_response_does_not_expose_error(
+    client,
+    mock_supabase,
+    caplog,
+):
+    class MalformedResponse:
+        @property
+        def session(self):
+            raise ValueError("SENTINEL-malformed-response-secret")
+
+    _store_recovery_token(client, "SENTINEL-recovery-token")
+    mock_supabase.auth.verify_otp.return_value = MalformedResponse()
+
+    response = _post_password_reset(client, follow_redirects=True)
+
+    assert b"verify this password reset link" in response.data
+    assert b"SENTINEL" not in response.data
+    assert "SENTINEL" not in caplog.text
+    mock_supabase.auth.update_user.assert_not_called()
+    mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (
+            AuthWeakPasswordError("SENTINEL-weak", 422, ["length"]),
+            PASSWORD_RESET_WEAK_PASSWORD_MESSAGE,
+        ),
+        (
+            AuthApiError("SENTINEL-weak", 422, "weak_password"),
+            PASSWORD_RESET_WEAK_PASSWORD_MESSAGE,
+        ),
+        (
+            AuthApiError("SENTINEL-same", 422, "same_password"),
+            PASSWORD_RESET_SAME_PASSWORD_MESSAGE,
+        ),
+        (
+            AuthSessionMissingError(),
+            PASSWORD_RESET_UPDATE_REJECTED_MESSAGE,
+        ),
+    ],
+    ids=["weak-class", "weak-code", "same-password", "missing-session"],
+)
+def test_reset_password_confirmed_update_rejection_requests_new_link(
+    client,
+    mock_supabase,
+    caplog,
+    error,
+    message,
+):
+    _store_recovery_token(client)
+    mock_supabase.auth.verify_otp.return_value.session = object()
+    mock_supabase.auth.update_user.side_effect = error
+
+    response = _post_password_reset(client)
+
+    assert response.status_code == 302
+    assert response.headers["Location"] == FORGOT_PASSWORD_URL
+    follow_up = client.get(FORGOT_PASSWORD_URL)
+    assert message.encode() in follow_up.data
+    assert b"SENTINEL" not in follow_up.data
+    assert "SENTINEL" not in caplog.text
+    mock_supabase.auth.verify_otp.assert_called_once()
+    mock_supabase.auth.update_user.assert_called_once()
+    mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
+    with client.session_transaction() as flask_session:
+        assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        AuthApiError("SENTINEL-unrecognized", 422, "validation_failed"),
+        AuthApiError("SENTINEL-server", 500, "unexpected_failure"),
+        AuthRetryableError("SENTINEL-gateway", 503),
+        AuthUnknownError("SENTINEL-parse", ValueError("SENTINEL-body")),
+        AuthApiError("SENTINEL-conflict", 500, "weak_password"),
+        AuthApiError("SENTINEL-none-status", None, "weak_password"),
+        AuthApiError("SENTINEL-string-status", "500", "same_password"),
+    ],
+    ids=[
+        "unrecognized-api",
+        "server-5xx",
+        "retryable-5xx",
+        "parse",
+        "conflicting-5xx-and-rejection-code",
+        "missing-status-and-rejection-code",
+        "nonnumeric-status-and-rejection-code",
+    ],
+)
+def test_reset_password_uncertain_update_errors_go_to_login(
+    client,
+    mock_supabase,
+    caplog,
+    error,
+):
+    _store_recovery_token(client, "SENTINEL-recovery-token")
+    mock_supabase.auth.verify_otp.return_value.session = object()
+    mock_supabase.auth.update_user.side_effect = error
+
+    response = _post_password_reset(client)
+
+    assert response.status_code == 302
+    assert response.headers["Location"] == LOGIN_URL
+    follow_up = client.get(LOGIN_URL)
+    assert b"confirm whether your password was updated" in follow_up.data
+    assert b"Try signing in with your new password" in follow_up.data
+    assert b"SENTINEL" not in follow_up.data
+    assert "SENTINEL" not in caplog.text
+    mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
+    mock_supabase.auth.verify_otp.assert_called_once()
+    mock_supabase.auth.update_user.assert_called_once()
+    with client.session_transaction() as flask_session:
+        assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
+
+
+def test_reset_password_mutation_then_response_failure_is_uncertain(
+    client,
+    mock_supabase,
+    caplog,
+):
+    _store_recovery_token(client, "SENTINEL-recovery-token")
+    mock_supabase.auth.verify_otp.return_value.session = object()
+    mutation = {"completed": False}
+
+    def mutate_then_fail(_attributes):
+        mutation["completed"] = True
+        raise AuthUnknownError(
+            "SENTINEL-response-parsing-failed",
+            ValueError("SENTINEL-bad-response"),
+        )
+
+    mock_supabase.auth.update_user.side_effect = mutate_then_fail
+
+    response = _post_password_reset(client)
+
+    assert mutation["completed"] is True
+    assert response.headers["Location"] == LOGIN_URL
+    follow_up = client.get(LOGIN_URL)
+    assert b"confirm whether your password was updated" in follow_up.data
+    assert b"Try signing in with your new password" in follow_up.data
+    assert b"SENTINEL" not in follow_up.data
+    assert "SENTINEL" not in caplog.text
+    mock_supabase.auth.verify_otp.assert_called_once()
+    mock_supabase.auth.update_user.assert_called_once()
+    mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
+    with client.session_transaction() as flask_session:
+        assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
+
+
+def test_reset_password_ambiguous_verification_cleanup_failure_preserves_result(
+    client,
+    mock_supabase,
+    caplog,
+):
+    _store_recovery_token(client, "SENTINEL-recovery-token")
+    mock_supabase.auth.verify_otp.side_effect = AuthUnknownError(
+        "SENTINEL-verification-detail",
+        ValueError("SENTINEL-response-detail"),
+    )
+    mock_supabase.auth.sign_out.side_effect = Exception("SENTINEL-cleanup-detail")
+
+    response = _post_password_reset(client)
+
+    assert response.status_code == 302
+    assert response.headers["Location"] == FORGOT_PASSWORD_URL
+    follow_up = client.get(FORGOT_PASSWORD_URL)
+    assert b"verify this password reset link" in follow_up.data
+    assert b"SENTINEL" not in follow_up.data
+    assert "SENTINEL" not in caplog.text
+    mock_supabase.auth.update_user.assert_not_called()
+    mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
+    with client.session_transaction() as flask_session:
+        assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
+
+
+def test_reset_password_cleanup_preserves_unrelated_flask_session_keys(
+    client,
+    mock_supabase,
+):
+    with client.session_transaction() as flask_session:
+        flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] = "recovery-token"
+        flask_session["user_id"] = "existing-user"
+        flask_session["email"] = "existing@example.com"
+    mock_supabase.auth.verify_otp.return_value.session = object()
+
+    response = _post_password_reset(client)
+
+    assert response.headers["Location"] == LOGIN_URL
+    with client.session_transaction() as flask_session:
+        assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
+        assert flask_session["user_id"] == "existing-user"
+        assert flask_session["email"] == "existing@example.com"
+
+
+@pytest.mark.parametrize(
+    ("update_error", "expected_location", "expected_message"),
+    [
+        (None, LOGIN_URL, b"Password updated. You can now log in."),
+        (
+            AuthApiError("weak", 422, "weak_password"),
+            FORGOT_PASSWORD_URL,
+            PASSWORD_RESET_WEAK_PASSWORD_MESSAGE.encode(),
+        ),
+        (
+            AuthApiError("server", 500, "unexpected_failure"),
+            LOGIN_URL,
+            PASSWORD_RESET_UPDATE_UNCERTAIN_MESSAGE.encode(),
+        ),
+    ],
+    ids=["success", "confirmed-rejection", "uncertain"],
+)
+def test_reset_password_cleanup_failure_preserves_primary_outcome(
+    client,
+    mock_supabase,
+    caplog,
+    update_error,
+    expected_location,
+    expected_message,
+):
+    _store_recovery_token(client)
+    mock_supabase.auth.verify_otp.return_value.session = object()
+    if update_error:
+        mock_supabase.auth.update_user.side_effect = update_error
+    mock_supabase.auth.sign_out.side_effect = Exception("SENTINEL-cleanup-secret")
+
+    response = _post_password_reset(client)
+
+    assert response.status_code == 302
+    assert response.headers["Location"] == expected_location
+    follow_up = client.get(expected_location)
+    if expected_message == PASSWORD_RESET_UPDATE_UNCERTAIN_MESSAGE.encode():
+        assert b"confirm whether your password was updated" in follow_up.data
+        assert b"Try signing in with your new password" in follow_up.data
+    else:
+        assert expected_message in follow_up.data
+    assert "SENTINEL-cleanup-secret" not in caplog.text
+    assert b"SENTINEL-cleanup-secret" not in follow_up.data
 
 # Logout Tests
 def test_logout_clears_session_and_redirects_to_login(auth_client):
