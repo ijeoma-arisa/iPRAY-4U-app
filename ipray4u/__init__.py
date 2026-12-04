@@ -1,4 +1,5 @@
 import os
+import logging
 from flask import (
   Flask,
   flash,
@@ -27,7 +28,18 @@ load_dotenv()
 csrf = CSRFProtect()
 limiter = Limiter(key_func=get_remote_address)
 
+
+def _limit_auth_dependency_logging():
+  # INFO/DEBUG may contain complete URLs or low-level request metadata. This
+  # does not guarantee that dependency WARNING/ERROR records are sensitive-free.
+  for logger_name in ("httpx", "httpcore"):
+    dependency_logger = logging.getLogger(logger_name)
+    dependency_logger.setLevel(
+      max(dependency_logger.getEffectiveLevel(), logging.WARNING)
+    )
+
 def create_app(test_config=None):
+  _limit_auth_dependency_logging()
   app = Flask(__name__, instance_relative_config=True)
   
   required_env_vars = TEST_REQUIRED_ENV_VARS if test_config else APP_REQUIRED_ENV_VARS

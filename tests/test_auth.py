@@ -1,4 +1,5 @@
 import os
+import logging
 
 import pytest
 from supabase_auth.errors import (
@@ -359,6 +360,7 @@ def test_auth_responses_are_not_cached(client):
 def test_forgot_password_does_not_reveal_account_existence(
     client,
     mock_supabase,
+    caplog,
 ):
     successful_response = client.post(
         FORGOT_PASSWORD_URL,
@@ -381,6 +383,13 @@ def test_forgot_password_does_not_reveal_account_existence(
     assert PASSWORD_RESET_SENT_MESSAGE.encode() in missing_account_response.data
     assert b"missing@example.com" not in missing_account_response.data
     assert b"User not found" not in missing_account_response.data
+    assert "missing@example.com" not in caplog.text
+    assert "User not found" not in caplog.text
+    assert "event=password_recovery" in caplog.text
+    assert "stage=send" in caplog.text
+    assert "category=request_failed" in caplog.text
+    assert "outcome=uncertain" in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
 
 
 def test_forgot_password_is_rate_limited(mock_supabase):
@@ -700,12 +709,16 @@ def test_reset_password_client_initialization_failure_retains_token(
     assert PASSWORD_RESET_UNAVAILABLE_MESSAGE.encode() in follow_up.data
     assert sentinel.encode() not in follow_up.data
     assert sentinel not in caplog.text
+    assert "stage=client_init" in caplog.text
+    assert "category=initialization_failed" in caplog.text
+    assert "exception_type=unexpected_exception" in caplog.text
     get_supabase.assert_called_once()
     with client.session_transaction() as flask_session:
         assert flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] == "recovery-token"
 
 
-def test_reset_password_expired_token_is_removed(client, mock_supabase):
+def test_reset_password_expired_token_is_removed(client, mock_supabase, caplog):
+    caplog.set_level(logging.INFO)
     _store_recovery_token(client)
     mock_supabase.auth.verify_otp.side_effect = AuthApiError(
         "SENTINEL-expired-detail", 403, "otp_expired"
@@ -716,6 +729,15 @@ def test_reset_password_expired_token_is_removed(client, mock_supabase):
     assert PASSWORD_RESET_ERROR_MESSAGE.encode() in response.data
     mock_supabase.auth.update_user.assert_not_called()
     mock_supabase.auth.sign_out.assert_not_called()
+    assert "stage=verify" in caplog.text
+    assert "category=token_rejected" in caplog.text
+    assert "outcome=confirmed_rejection" in caplog.text
+    assert "sdk_code=otp_expired" in caplog.text
+    assert "SENTINEL-expired-detail" not in caplog.text
+    event_record = next(
+        record for record in caplog.records if "category=token_rejected" in record.message
+    )
+    assert event_record.levelno == logging.INFO
     with client.session_transaction() as flask_session:
         assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
 
@@ -731,6 +753,7 @@ def test_reset_password_expired_token_is_removed(client, mock_supabase):
 def test_reset_password_verification_rate_limit_retains_token(
     client,
     mock_supabase,
+    caplog,
     error,
 ):
     _store_recovery_token(client)
@@ -744,6 +767,12 @@ def test_reset_password_verification_rate_limit_retains_token(
     assert PASSWORD_RESET_VERIFICATION_RATE_LIMIT_MESSAGE.encode() in follow_up.data
     mock_supabase.auth.update_user.assert_not_called()
     mock_supabase.auth.sign_out.assert_not_called()
+    assert "category=rate_limited" in caplog.text
+    assert "outcome=confirmed_rejection" in caplog.text
+    event_record = next(
+        record for record in caplog.records if "category=rate_limited" in record.message
+    )
+    assert event_record.levelno == logging.WARNING
     with client.session_transaction() as flask_session:
         assert flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] == "recovery-token"
 
@@ -806,6 +835,8 @@ def test_reset_password_ambiguous_verification_failure_cleans_up(
     mock_supabase.auth.update_user.assert_not_called()
     mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
     assert "SENTINEL" not in caplog.text
+    assert "category=verification_failed" in caplog.text
+    assert "outcome=uncertain" in caplog.text
     assert b"SENTINEL" not in response.data
     with client.session_transaction() as flask_session:
         assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
@@ -834,7 +865,11 @@ def test_reset_password_malformed_verification_response_cleans_up(
         assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
 
 
-def test_reset_password_missing_verified_session_cleans_up(client, mock_supabase):
+def test_reset_password_missing_verified_session_cleans_up(
+    client,
+    mock_supabase,
+    caplog,
+):
     _store_recovery_token(client)
     mock_supabase.auth.verify_otp.return_value.session = None
 
@@ -843,6 +878,12 @@ def test_reset_password_missing_verified_session_cleans_up(client, mock_supabase
     assert b"verify this password reset link" in response.data
     mock_supabase.auth.update_user.assert_not_called()
     mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
+    assert "stage=verify" in caplog.text
+    assert "category=session_missing" in caplog.text
+    event_record = next(
+        record for record in caplog.records if "category=session_missing" in record.message
+    )
+    assert event_record.levelno == logging.ERROR
 
 
 def test_reset_password_malformed_verification_response_does_not_expose_error(
@@ -863,28 +904,34 @@ def test_reset_password_malformed_verification_response_does_not_expose_error(
     assert b"verify this password reset link" in response.data
     assert b"SENTINEL" not in response.data
     assert "SENTINEL" not in caplog.text
+    assert "category=malformed_response" in caplog.text
+    assert "outcome=uncertain" in caplog.text
     mock_supabase.auth.update_user.assert_not_called()
     mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
 
 
 @pytest.mark.parametrize(
-    ("error", "message"),
+    ("error", "message", "category"),
     [
         (
             AuthWeakPasswordError("SENTINEL-weak", 422, ["length"]),
             PASSWORD_RESET_WEAK_PASSWORD_MESSAGE,
+            "policy_rejected",
         ),
         (
             AuthApiError("SENTINEL-weak", 422, "weak_password"),
             PASSWORD_RESET_WEAK_PASSWORD_MESSAGE,
+            "policy_rejected",
         ),
         (
             AuthApiError("SENTINEL-same", 422, "same_password"),
             PASSWORD_RESET_SAME_PASSWORD_MESSAGE,
+            "policy_rejected",
         ),
         (
             AuthSessionMissingError(),
             PASSWORD_RESET_UPDATE_REJECTED_MESSAGE,
+            "session_missing",
         ),
     ],
     ids=["weak-class", "weak-code", "same-password", "missing-session"],
@@ -895,6 +942,7 @@ def test_reset_password_confirmed_update_rejection_requests_new_link(
     caplog,
     error,
     message,
+    category,
 ):
     _store_recovery_token(client)
     mock_supabase.auth.verify_otp.return_value.session = object()
@@ -908,6 +956,12 @@ def test_reset_password_confirmed_update_rejection_requests_new_link(
     assert message.encode() in follow_up.data
     assert b"SENTINEL" not in follow_up.data
     assert "SENTINEL" not in caplog.text
+    assert f"category={category}" in caplog.text
+    assert "outcome=confirmed_rejection" in caplog.text
+    event_record = next(
+        record for record in caplog.records if f"category={category}" in record.message
+    )
+    assert event_record.levelno == logging.WARNING
     mock_supabase.auth.verify_otp.assert_called_once()
     mock_supabase.auth.update_user.assert_called_once()
     mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
@@ -955,6 +1009,12 @@ def test_reset_password_uncertain_update_errors_go_to_login(
     assert b"Try signing in with your new password" in follow_up.data
     assert b"SENTINEL" not in follow_up.data
     assert "SENTINEL" not in caplog.text
+    assert "category=update_uncertain" in caplog.text
+    assert "outcome=uncertain" in caplog.text
+    event_record = next(
+        record for record in caplog.records if "category=update_uncertain" in record.message
+    )
+    assert event_record.levelno == logging.ERROR
     mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
     mock_supabase.auth.verify_otp.assert_called_once()
     mock_supabase.auth.update_user.assert_called_once()
@@ -1084,6 +1144,83 @@ def test_reset_password_cleanup_failure_preserves_primary_outcome(
         assert expected_message in follow_up.data
     assert "SENTINEL-cleanup-secret" not in caplog.text
     assert b"SENTINEL-cleanup-secret" not in follow_up.data
+    assert "stage=cleanup" in caplog.text
+    assert "category=cleanup_failed" in caplog.text
+
+
+def test_auth_dependency_loggers_are_not_below_warning(app):
+    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+    assert logging.getLogger("httpcore").getEffectiveLevel() >= logging.WARNING
+
+
+@pytest.mark.parametrize(
+    ("root_level", "existing_level", "expected_level"),
+    [
+        (logging.DEBUG, logging.NOTSET, logging.WARNING),
+        (logging.INFO, logging.NOTSET, logging.WARNING),
+        (logging.WARNING, logging.NOTSET, logging.WARNING),
+        (logging.DEBUG, logging.ERROR, logging.ERROR),
+    ],
+)
+def test_auth_dependency_loggers_have_explicit_sticky_minimum(
+    root_level,
+    existing_level,
+    expected_level,
+):
+    from ipray4u import _limit_auth_dependency_logging
+
+    root_logger = logging.getLogger()
+    dependency_loggers = [logging.getLogger("httpx"), logging.getLogger("httpcore")]
+    original_root_level = root_logger.level
+    original_levels = [logger.level for logger in dependency_loggers]
+
+    try:
+        root_logger.setLevel(root_level)
+        for logger in dependency_loggers:
+            logger.setLevel(existing_level)
+
+        _limit_auth_dependency_logging()
+
+        for logger in dependency_loggers:
+            assert logger.level == expected_level
+        root_logger.setLevel(logging.DEBUG)
+        for logger in dependency_loggers:
+            assert logger.getEffectiveLevel() == expected_level
+    finally:
+        root_logger.setLevel(original_root_level)
+        for logger, original_level in zip(dependency_loggers, original_levels):
+            logger.setLevel(original_level)
+
+
+def test_password_reset_logger_failure_preserves_uncertain_update_outcome(
+    app,
+    client,
+    mock_supabase,
+    mocker,
+):
+    _store_recovery_token(client)
+    mock_supabase.auth.verify_otp.return_value.session = object()
+    mock_supabase.auth.update_user.side_effect = AuthUnknownError(
+        "SENTINEL-update-secret",
+        ValueError("SENTINEL-response-secret"),
+    )
+    mocker.patch.object(
+        app.logger,
+        "log",
+        side_effect=RuntimeError("SENTINEL-logger-secret"),
+    )
+
+    response = _post_password_reset(client)
+
+    assert response.status_code == 302
+    assert response.headers["Location"] == LOGIN_URL
+    follow_up = client.get(LOGIN_URL)
+    assert b"confirm whether your password was updated" in follow_up.data
+    mock_supabase.auth.verify_otp.assert_called_once()
+    mock_supabase.auth.update_user.assert_called_once()
+    mock_supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
+    with client.session_transaction() as flask_session:
+        assert PASSWORD_RESET_TOKEN_HASH_KEY not in flask_session
 
 # Logout Tests
 def test_logout_clears_session_and_redirects_to_login(auth_client):
