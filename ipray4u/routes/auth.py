@@ -233,10 +233,9 @@ def forgot_password():
     flash(PASSWORD_RESET_SENT_MESSAGE, "success")
     return redirect(url_for("auth.forgot_password_page"))
 
-#TODO: Improve password recovery UX:
-# Verify recovery tokens before displaying the reset-password form
-# so expired, reused, or invalid links redirect immediately to Forgot Password page
-# instead of allowing password entry only to reject it afterwards.
+# Recovery tokens are deliberately verified on POST. Verifying on GET could
+# consume a one-time token when an email scanner, link preview, or prefetcher
+# visits the recovery URL.
  
 @auth_blueprint.get("/reset-password")
 def reset_password_page():
@@ -440,7 +439,6 @@ def login_user():
         session["user_id"] = user_id
         session["email"] = email
         
-        flash("Welcome back!", "success")
         return redirect(url_for("pages.prayer_requests_page"))
         
     except AuthApiError:

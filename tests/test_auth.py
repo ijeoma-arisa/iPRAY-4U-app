@@ -145,6 +145,37 @@ def test_login_with_valid_credentials_sets_session_and_redirects(
         assert session["email"] == mock_login_response.user.email
 
 
+def test_successful_login_does_not_render_flash_banner_on_reset_password(
+    client,
+    mock_login_response,
+    auth_form_data,
+    mock_supabase,
+):
+    mock_supabase.auth.sign_in_with_password.return_value = mock_login_response
+
+    login_response = client.post(LOGIN_URL, data=auth_form_data)
+    assert login_response.status_code == 302
+    assert login_response.headers["Location"] == PRAYER_REQUESTS_URL
+
+    prayer_requests_response = client.get(login_response.headers["Location"])
+    assert prayer_requests_response.status_code == 200
+
+    reset_response = client.get(
+        f"{RESET_PASSWORD_URL}?token_hash=recovery-token&type=recovery",
+        follow_redirects=True,
+    )
+
+    assert reset_response.status_code == 200
+    assert b"Reset Password" in reset_response.data
+    assert b'class="flash-messages"' not in reset_response.data
+    mock_supabase.auth.verify_otp.assert_not_called()
+
+    with client.session_transaction() as flask_session:
+        assert flask_session["user_id"] == mock_login_response.user.id
+        assert flask_session["email"] == mock_login_response.user.email
+        assert flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] == "recovery-token"
+
+
 def test_login_normalizes_email_before_sending_credentials(
     client,
     mock_login_response,
@@ -268,6 +299,19 @@ def test_reset_password_page_loads(client):
     ) == 2
     assert b">Show<" not in response.data
     assert b"reset-password.js" in response.data
+    assert b">Request a new reset link</a>" in response.data
+    assert f'href="{FORGOT_PASSWORD_URL}"'.encode() in response.data
+
+
+def test_forgot_password_page_preserves_stored_recovery_token(client):
+    with client.session_transaction() as flask_session:
+        flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] = "recovery-token"
+
+    response = client.get(FORGOT_PASSWORD_URL)
+
+    assert response.status_code == 200
+    with client.session_transaction() as flask_session:
+        assert flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] == "recovery-token"
 
 
 def test_forgot_password_sends_reset_email(client, mock_supabase):
@@ -455,6 +499,11 @@ def test_forgot_password_is_rate_limited_by_email(mock_supabase):
 
 
 def test_reset_password_stores_recovery_token_hash(client, mock_supabase):
+    with client.session_transaction() as flask_session:
+        flask_session["user_id"] = "existing-user-id"
+        flask_session["email"] = "existing@example.com"
+        flask_session["unrelated"] = "preserved"
+
     response = client.get(
         f"{RESET_PASSWORD_URL}?token_hash=recovery-token&type=recovery"
     )
@@ -464,6 +513,9 @@ def test_reset_password_stores_recovery_token_hash(client, mock_supabase):
 
     with client.session_transaction() as flask_session:
         assert flask_session[PASSWORD_RESET_TOKEN_HASH_KEY] == "recovery-token"
+        assert flask_session["user_id"] == "existing-user-id"
+        assert flask_session["email"] == "existing@example.com"
+        assert flask_session["unrelated"] == "preserved"
 
     mock_supabase.auth.verify_otp.assert_not_called()
 
